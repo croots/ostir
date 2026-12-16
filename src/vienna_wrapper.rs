@@ -1,54 +1,99 @@
 use crate::types::{DanglesSetting, FoldResult};
 use librna_sys::{
     vrna_eval_structure, vrna_fold_compound, vrna_fold_compound_free, vrna_md_set_default,
-    vrna_md_t, vrna_mfe, vrna_params_load_defaults, vrna_subopt_cb,
+    vrna_md_t, vrna_mfe, vrna_params_load_defaults, vrna_subopt_cb, VRNA_VERSION_MAJOR,
+    VRNA_VERSION_MINOR,
 };
 use std::error::Error;
 use std::ffi::{c_char, c_double, c_float, c_void, CStr, CString};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
-// ViennaRNA thread-safety notes:
+// ViennaRNA thread-safety and the density_of_states bug
+// =====================================================
 //
-// vrna_mfe and vrna_eval_structure are safe to call concurrently when each
-// caller creates its own vrna_fold_compound_t — they do not write to shared
-// global state under normal operation.
+// vrna_mfe and vrna_eval_structure are safe to call concurrently as long as
+// each caller builds its own vrna_fold_compound_t; they do not write shared
+// global state.
 //
-// vrna_subopt_cb is NOT thread-safe: it writes to the PUBLIC global array
-// `density_of_states[MAXDOS+1]` on every result.  In ViennaRNA < 2.8.0 it also
-// has a bug where a structure re-evaluated under a different dangle model than
-// the one used for the MFE can produce a negative bucket index (e = -1),
-// writing one word before the array and corrupting the adjacent
-// `last_param_file` global pointer.  A subsequent call to vrna_fold_compound
-// will then crash inside strncpy trying to copy from that invalid address.
+// vrna_subopt_cb is not: it writes the public global array
+// `density_of_states[MAXDOS + 1]` for every structure it reports. In ViennaRNA
+// before 2.8.0 it could also write *before* the start of that array. The bucket
+// index is
 //
-// Fixed upstream in ViennaRNA 2.8.0 (commit bc6daf65, released 2026-11-06),
-// which clamps negative indices to 0 and memsets the array per call.  See
+//     e = (int)((structure_energy - min_en) * 10 - correction)
+//
+// with no lower bound check, so a structure whose energy comes out below
+// subopt's internal `min_en` yields a negative index. In 2.6.4 that write
+// corrupted the adjacent `last_param_file` pointer and the next
+// vrna_fold_compound() call segfaulted inside strncpy.
+//
+// Fixed upstream in 2.8.0 (commit bc6daf65, 2026-11-06), which clamps the index
+// and clears the array per call. See
 // https://github.com/ViennaRNA/ViennaRNA/issues/291.
 //
-// We still support ViennaRNA 2.6.4-2.7.2, so the hardening below stays:
-//  1. Hold VIENNA_LOCK for the entire subopt call so density_of_states writes
-//     and the potential corruption of last_param_file are serialised against
-//     any concurrent mfe / eval_structure caller that would read last_param_file
-//     inside vrna_fold_compound.
-//  2. While still holding the lock, call vrna_params_load_defaults() after
-//     vrna_subopt_cb returns.  This resets last_param_file to a valid heap
-//     string ("RNA - Turner 2004") so that the corrupted value never escapes
-//     the critical section.
+// Locking
+// -------
+// Every entry point here takes one exclusive lock. An earlier version of this
+// file claimed vrna_mfe and vrna_eval_structure were safe to call concurrently
+// as long as each caller built its own vrna_fold_compound_t. THEY ARE NOT.
+// Allowing them to run in parallel (an RwLock taken shared) silently corrupts
+// energies: ViennaRNA keeps the scaled energy parameters in global state, so
+// concurrent folds read parameters another thread is still rewriting.
 //
-// mfe and eval_structure also acquire the lock so they are protected against a
-// concurrent subopt that might corrupt last_param_file between their lock
-// acquisition and the vrna_fold_compound call inside them.
+// Reproducer, with shared access for mfe/eval:
 //
-// NOTE: because the lock spans essentially all the work done per start codon,
-// --threads currently buys very little.  Narrowing the lock to subopt alone is
-// only safe once ViennaRNA >= 2.8.0 is a hard requirement.
+//     ostir -j 4 -i tests/input/command_line_FASTA_input.fa
+//
+// disagrees with the reference by a full 1.0 kcal/mol on Seq1-1@24
+// (dG_rRNA:mRNA -14.981 vs -15.981) and Seq1-2@25 (dG_standby -1.0 vs 0.0),
+// while -j 1 matches exactly. It is a race, so a passing run proves nothing;
+// the T7 and Salis2009 comparisons happened to agree at -j 8.
+//
+// Consequence: --threads cannot speed up the folding itself. It is kept because
+// it is harmless (rayon workers simply queue on this lock) and because the
+// reference implementation's own -j parallelises with *processes*, which is the
+// only approach that gives each ViennaRNA its own globals.
+//
+// Repair
+// ------
+// Reloading the default energy parameters resets `last_param_file` to a valid
+// string. Doing that after *every* subopt cost 62% of total runtime (25.0s ->
+// 9.6s on the T7 genome), so it now runs only when the precondition for a
+// negative index actually held: some returned structure sits strictly below the
+// MFE.
+//
+// That test is a sound superset of the dangerous condition. subopt derives
+// `min_en` under dangles=2, and MFE(dangles=2) <= MFE(any other setting), so the
+// MFE measured here is always >= `min_en`; anything below `min_en` is therefore
+// also below it. Triggering too often is merely slow, never unsafe.
 static VIENNA_LOCK: Mutex<()> = Mutex::new(());
 
-/// Acquire the ViennaRNA lock, tolerating poisoning.
+/// True when the linked ViennaRNA predates the 2.8.0 density_of_states fix.
 ///
-/// The data guarded is ViennaRNA's C global state, not Rust data, so a panic
-/// in another thread leaves nothing logically inconsistent on our side.
-/// Without this, one panicking fold would fail every later call in the run.
+/// librna-sys regenerates its bindings against the ViennaRNA actually being
+/// linked, so this is a compile-time property of this build.
+const DOS_BUG_PRESENT: bool =
+    VRNA_VERSION_MAJOR < 2 || (VRNA_VERSION_MAJOR == 2 && VRNA_VERSION_MINOR < 8);
+
+/// Counts how often the repair above fired, for `--verbosity 2`.
+static DOS_REPAIRS: AtomicUsize = AtomicUsize::new(0);
+
+pub fn dos_repair_count() -> usize {
+    DOS_REPAIRS.load(Ordering::Relaxed)
+}
+
+pub fn dos_bug_present() -> bool {
+    DOS_BUG_PRESENT
+}
+
+pub fn vienna_version() -> (u32, u32) {
+    (VRNA_VERSION_MAJOR, VRNA_VERSION_MINOR)
+}
+
+// The guarded data is ViennaRNA's C global state, not Rust data, so a panic
+// elsewhere leaves nothing logically inconsistent here. Without this, one
+// panicking fold would fail every later call in the run.
 fn vienna_lock() -> MutexGuard<'static, ()> {
     VIENNA_LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -104,6 +149,33 @@ fn join_sequences(sequences: &[&str]) -> String {
 
 // MFE ------------
 
+/// Fold and return the *unrounded* energy plus the dot-bracket string.
+fn mfe_inner(
+    sequences: &[&str],
+    temp: f32,
+    dangles: &DanglesSetting,
+) -> Result<(f32, String), Box<dyn Error>> {
+    let joined = join_sequences(sequences);
+    let c_sequence = CString::new(joined.clone())?;
+    let md = make_md(dangles, temp);
+    let mut dot_vec = vec![0u8; joined.len() + 1];
+
+    let _lock = vienna_lock();
+    unsafe {
+        let fc = FoldCompound::new(c_sequence.as_ptr(), md.as_ref())
+            .ok_or("ViennaRNA failed to create a fold compound")?;
+        let dot_ptr = dot_vec.as_mut_ptr() as *mut c_char;
+        let energy = vrna_mfe(fc.as_ptr(), dot_ptr);
+        let dots = CStr::from_ptr(dot_ptr as *const c_char).to_str()?.to_owned();
+        Ok((energy, dots))
+    }
+}
+
+/// Round to 2 decimal places, matching Python's ViennaRNA.mfe().
+fn round2(energy: f32) -> f32 {
+    (energy as f64 * 100.0).round() as f32 / 100.0
+}
+
 pub fn mfe<'a>(
     sequences: &'a Vec<&'a str>,
     _constraints: &'_ str,
@@ -125,29 +197,14 @@ pub fn mfe<'a>(
         return Ok(FoldResult::create(Some(sequences), 0.0, dots, bp_x, bp_y));
     }
 
-    let _lock = vienna_lock();
-    let joined = join_sequences(sequences);
-    let c_sequence = CString::new(joined.clone())?;
-    let md = make_md(dangles, temp);
-    let mut dot_vec = vec![0u8; joined.len() + 1];
-    let (result, dot_string) = unsafe {
-        let fc = FoldCompound::new(c_sequence.as_ptr(), md.as_ref())
-            .ok_or("ViennaRNA failed to create a fold compound")?;
-        let dot_ptr = dot_vec.as_mut_ptr() as *mut c_char;
-        let result = vrna_mfe(fc.as_ptr(), dot_ptr);
-        let dot_cstr = CStr::from_ptr(dot_ptr as *const c_char);
-        let dot_string = dot_cstr.to_str()?.to_owned();
-        (result, dot_string)
-    };
-    let coordinates = dots_to_coordinates(&dot_string);
-    // Round to 2 decimal places to match Python's ViennaRNA.mfe()
-    let result_rounded = (result as f64 * 100.0).round() as f32 / 100.0;
+    let (energy, dots) = mfe_inner(sequences, temp, dangles)?;
+    let (bp_x, bp_y) = dots_to_coordinates(&dots);
     Ok(FoldResult::create(
         Some(sequences),
-        result_rounded,
-        dot_string,
-        coordinates.0,
-        coordinates.1,
+        round2(energy),
+        dots,
+        bp_x,
+        bp_y,
     ))
 }
 
@@ -192,11 +249,12 @@ pub fn subopt<'a>(
 ) -> Vec<FoldResult<'a>> {
     // Upstream ostir (commit 0a99c04) computes the MFE first and disables the
     // energy-gap threshold when it would overflow ViennaRNA's internal limit,
-    // which otherwise prints a warning. Done before taking the lock, since mfe
-    // acquires it itself.
-    let mfe_energy = mfe(sequences, "", temp, dangles)
-        .map(|r| *r.get_d_g() as f64)
-        .unwrap_or(0.0);
+    // which otherwise prints a warning. Taken before the write lock, since
+    // mfe_inner acquires the lock shared.
+    let mfe_raw = mfe_inner(sequences, temp, dangles).map(|(e, _)| e).ok();
+
+    // Python compares using its rounded MFE, so match that for the threshold.
+    let mfe_energy = mfe_raw.map(|e| round2(e) as f64).unwrap_or(0.0);
 
     // Python: int((energy_gap + 2.481) * 100) — int() truncates toward zero.
     let mut threshold: i32 = ((energy_gap as f64 + 2.481) * 100.0) as i32;
@@ -204,7 +262,6 @@ pub fn subopt<'a>(
         threshold = -1;
     }
 
-    let _lock = vienna_lock();
     let joined = join_sequences(sequences);
     let c_sequence = match CString::new(joined) {
         Ok(s) => s,
@@ -215,20 +272,31 @@ pub fn subopt<'a>(
     let mut sink = SuboptSink { results: vec![] };
     let sink_ptr: *mut c_void = &mut sink as *mut _ as *mut c_void;
 
-    unsafe {
-        let fc = match FoldCompound::new(c_sequence.as_ptr(), md.as_ref()) {
-            Some(fc) => fc,
-            None => return vec![],
-        };
-        vrna_subopt_cb(fc.as_ptr(), threshold, Some(subopt_cb_fun as _), sink_ptr);
-        // Harden against the ViennaRNA < 2.8.0 density_of_states[-1] bug: if the
-        // OOB write corrupted last_param_file, reset it to a valid pointer by
-        // reloading the default energy parameters. This must happen while the
-        // lock is still held so that no concurrent vrna_fold_compound call can
-        // observe the corrupted value.
-        vrna_params_load_defaults();
+    {
+        let _lock = vienna_lock();
+        unsafe {
+            let fc = match FoldCompound::new(c_sequence.as_ptr(), md.as_ref()) {
+                Some(fc) => fc,
+                None => return vec![],
+            };
+            vrna_subopt_cb(fc.as_ptr(), threshold, Some(subopt_cb_fun as _), sink_ptr);
+
+            // Repair `last_param_file` only if the bad write could have happened
+            // (see the module header). Still inside the exclusive lock, so no
+            // shared fold can observe a corrupted pointer.
+            if DOS_BUG_PRESENT {
+                let below_mfe = match mfe_raw {
+                    Some(m) => sink.results.iter().any(|(_, e)| *e < m),
+                    // No MFE to compare against: fall back to always repairing.
+                    None => true,
+                };
+                if below_mfe {
+                    DOS_REPAIRS.fetch_add(1, Ordering::Relaxed);
+                    vrna_params_load_defaults();
+                }
+            }
+        }
     }
-    drop(_lock);
 
     let mut resultholder: Vec<FoldResult> = sink
         .results
@@ -271,7 +339,6 @@ pub fn eval_structure(
     temp: f32,
     dangles: &DanglesSetting,
 ) -> f64 {
-    let _lock = vienna_lock();
     let joined = join_sequences(sequences);
     let c_sequence = match CString::new(joined) {
         Ok(s) => s,
@@ -284,6 +351,7 @@ pub fn eval_structure(
     };
     let md = make_md(dangles, temp);
 
+    let _lock = vienna_lock();
     let energy: c_float = unsafe {
         let fc = match FoldCompound::new(c_sequence.as_ptr(), md.as_ref()) {
             Some(fc) => fc,

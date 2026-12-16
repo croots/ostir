@@ -382,7 +382,7 @@ struct Cli {
     #[arg(short = 'q', long)]
     print_asd: bool,
 
-    /// Verbosity: 0 = silent, 1 = progress bar
+    /// Verbosity: 0 = silent, 1 = progress bar, 2 = also ViennaRNA diagnostics
     #[arg(short = 'v', long, default_value = "0")]
     verbosity: u8,
 }
@@ -390,10 +390,23 @@ struct Cli {
 fn main() {
     let cli = Cli::parse();
 
-    if cli.verbosity > 1 {
-        eprintln!("Warning: verbosity levels above 1 are treated as 1");
+    if cli.verbosity > 2 {
+        eprintln!("Warning: verbosity levels above 2 are treated as 2");
     }
     let verbosity = cli.verbosity.min(1);
+    let diagnostics = cli.verbosity >= 2;
+
+    if diagnostics {
+        let (major, minor) = vienna_wrapper::vienna_version();
+        eprintln!(
+            "ViennaRNA {major}.{minor}.x linked; density_of_states workaround {}",
+            if vienna_wrapper::dos_bug_present() {
+                "active (fixed upstream in 2.8.0)"
+            } else {
+                "not needed"
+            }
+        );
+    }
 
     // Configure the rayon pool once for the whole run rather than rebuilding it
     // per sequence. NOTE: ViennaRNA's global state forces a lock around most of
@@ -474,6 +487,13 @@ fn main() {
         write_results(&mut wtr, &results, seq_col, asd_col, &mut headers_written);
     }
     wtr.flush().expect("Failed to flush CSV writer");
+
+    if diagnostics && vienna_wrapper::dos_bug_present() {
+        eprintln!(
+            "density_of_states repairs performed: {}",
+            vienna_wrapper::dos_repair_count()
+        );
+    }
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
