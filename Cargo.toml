@@ -6,12 +6,17 @@ edition = "2021"
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [dependencies]
-indicatif = "0.17.8"
-librna-sys = "0.2.2"
-num = "0.4.1"
+# 0.2.2 only supports ViennaRNA <= 2.6.x: its wrapper.h includes
+# ViennaRNA/zscore.h and plotting/naview.h unconditionally, which 2.7.x moved.
+# 0.4.0 version-gates its headers (VRNA_VERSION_GEQ) and supports >= 2.5.0,
+# including 2.8.0 where the density_of_states bug is fixed.
+librna-sys = "0.4.0"
 openmp-sys = "1.2.3"
-polars = "0.40.0"
-pyo3 = "0.22.0"
+clap = { version = "4", features = ["derive"] }
+csv = "1"
+serde = { version = "1", features = ["derive"] }
+rayon = "1"
+indicatif = "0.17"
 
 [profile.release]
 lto = "fat"

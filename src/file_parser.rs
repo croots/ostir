@@ -1,3 +1,191 @@
+use std::path::Path;
+
+/// Normalize an input sequence the way the reference implementation does.
+///
+/// Upstream ostir coerces sequences to upper case at every entry point
+/// (barricklab/ostir #15 and #18: `shortcuts.from_csv` and
+/// `ostir_farm.ostir_farm` both call `.upper()`), which matters because
+/// tests/input/T7_genome.fasta is lower case. `.` and `_` are stripped as in
+/// `ostir_factory`.
+///
+/// Non-ASCII bytes are rejected rather than passed through: start-codon search
+/// slices the sequence by byte offset, so a multi-byte character would panic
+/// with "byte index is not a char boundary". Ambiguity codes (N, R, Y, ...) are
+/// deliberately *not* rejected — the reference implementation accepts them and
+/// real genomes contain them.
+pub fn normalize_sequence(seq: &str) -> Result<String, String> {
+    if !seq.is_ascii() {
+        return Err(format!(
+            "Sequence contains non-ASCII characters, only nucleotide letters are accepted: {:.40}",
+            seq
+        ));
+    }
+    Ok(seq
+        .replace([' ', '.', '_'], "")
+        .to_uppercase())
+}
+
+/// Parse multi-FASTA text, returning (name, sequence) pairs.
+pub fn parse_fasta_str(content: &str) -> Vec<(String, String)> {
+    let mut sequences = Vec::new();
+    let mut current_name = String::new();
+    let mut current_seq = String::new();
+
+    for line in content.lines() {
+        let line = line.trim();
+        if line.starts_with('>') {
+            if !current_seq.is_empty() {
+                sequences.push((current_name.clone(), current_seq.clone()));
+                current_seq.clear();
+            }
+            current_name = line[1..].trim().to_string();
+            if current_name.is_empty() {
+                current_name = "unnamed".to_string();
+            }
+        } else if !line.is_empty() {
+            current_seq.push_str(line);
+        }
+    }
+    if !current_seq.is_empty() {
+        sequences.push((current_name, current_seq));
+    }
+    sequences
+}
+
+/// A single input sequence with all parameters for an OSTIR run.
+#[derive(Debug, Clone)]
+pub struct OstirInput {
+    /// Normalized (upper case, `.`/`_` stripped) sequence used for all folding.
+    pub sequence: String,
+    /// The sequence exactly as it appeared in the input, used only for the
+    /// optional `sequence` output column.
+    ///
+    /// Upstream computes on the upper-cased sequence but echoes the raw row
+    /// back: `ostir.py:636` reads that column from the untouched
+    /// `csv.DictReader` rows, so a mixed-case input stays mixed case in the
+    /// output (see tests/expected/command_line_CSV_input_alternate_columns_and_defaults.csv).
+    pub display_sequence: String,
+    pub name: String,
+    pub asd: String,
+    pub start: usize,  // 1-indexed
+    pub end: Option<usize>, // 1-indexed; None = sequence length
+    pub circular: bool,
+    pub print_sequence: bool,
+    pub print_asd: bool,
+}
+
+impl OstirInput {
+    pub fn new(sequence: String, name: String) -> Self {
+        OstirInput {
+            display_sequence: sequence.clone(),
+            sequence,
+            name,
+            asd: "ACCTCCTTA".to_string(),
+            start: 1,
+            end: None,
+            circular: false,
+            print_sequence: false,
+            print_asd: false,
+        }
+    }
+}
+
+/// Parse a FASTA file into OstirInput records, applying CLI defaults.
+pub fn parse_fasta_file(path: &Path, defaults: &OstirInput) -> Result<Vec<OstirInput>, std::io::Error> {
+    let content = std::fs::read_to_string(path)?;
+    let pairs = parse_fasta_str(&content);
+    pairs
+        .into_iter()
+        .map(|(name, seq)| {
+            let sequence = normalize_sequence(&seq)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+            Ok(OstirInput {
+            sequence,
+            display_sequence: seq,
+            name,
+            asd: defaults.asd.clone(),
+            start: defaults.start,
+            end: defaults.end,
+            circular: defaults.circular,
+            print_sequence: defaults.print_sequence,
+            print_asd: defaults.print_asd,
+            })
+        })
+        .collect()
+}
+
+/// Parse a CSV file into OstirInput records.
+/// Supports columns: sequence/seq, name/id, anti-Shine-Dalgarno, start, end, circular
+pub fn parse_csv_file(path: &Path, defaults: &OstirInput) -> Result<Vec<OstirInput>, std::io::Error> {
+    let content = std::fs::read_to_string(path)?;
+    let mut inputs = Vec::new();
+    let mut idx = 0usize;
+
+    // Strip blank/comment lines then feed to csv reader
+    let filtered: String = content
+        .lines()
+        .filter(|l| !l.trim().is_empty() && !l.trim().starts_with('#'))
+        .map(|l| format!("{}\n", l))
+        .collect();
+
+    let mut rdr = csv::Reader::from_reader(filtered.as_bytes());
+    let headers: Vec<String> = rdr
+        .headers()
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?
+        .iter()
+        .map(|h| h.to_lowercase())
+        .collect();
+
+    for record in rdr.records() {
+        idx += 1;
+        let record = record.map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
+        let get = |key: &str| -> Option<String> {
+            headers.iter().position(|h| h == key).and_then(|i| record.get(i)).map(|v| v.to_string()).filter(|v| !v.is_empty())
+        };
+
+        let raw_sequence = get("sequence").or_else(|| get("seq"))
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "Missing 'sequence'/'seq' column"))?;
+        let sequence = normalize_sequence(&raw_sequence)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+
+        let name = get("name").or_else(|| get("id")).unwrap_or_else(|| format!("sequence_{}", idx));
+
+        let asd = get("anti-shine-dalgarno")
+            .or_else(|| get("anti_shine_dalgarno"))
+            .unwrap_or_else(|| defaults.asd.clone());
+        let asd = if asd.is_empty() { defaults.asd.clone() } else { asd };
+
+        let start = get("start")
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(defaults.start);
+        // Upstream precedence (shortcuts.py:60):
+        //   end_loc_1 = row['end'] or cli_end or row['start'] or len(sequence)
+        // The fallback to the row's own `start` is load-bearing: a CSV that
+        // gives `start` but no `end` is scanned at that single position only,
+        // which is how tests/input/Salis2009.csv yields one row per sequence.
+        let end = get("end")
+            .and_then(|v| v.parse::<usize>().ok())
+            .or(defaults.end)
+            .or_else(|| get("start").and_then(|v| v.parse::<usize>().ok()));
+        let circular = get("circular")
+            .map(|v| matches!(v.to_lowercase().as_str(), "true" | "t" | "yes" | "y" | "1"))
+            .unwrap_or(defaults.circular);
+
+        inputs.push(OstirInput {
+            sequence,
+            display_sequence: raw_sequence,
+            name,
+            asd,
+            start,
+            end,
+            circular,
+            print_sequence: defaults.print_sequence,
+            print_asd: defaults.print_asd,
+        });
+    }
+    Ok(inputs)
+}
+
 pub mod fileparser {
     use std::char;
     use std::io::Error;
