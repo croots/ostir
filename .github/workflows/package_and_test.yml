@@ -6,40 +6,137 @@ on:
   schedule:
     - cron: '0 0 1 * *'
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
-  create-env:
-    name: ${{ matrix.os }} 
+  build-and-test:
+    name: ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
     defaults:
       run:
-        shell: bash -l {0}
-        
+        # -l so the conda environment is active, -e so a failing command fails
+        # the step.
+        shell: bash -el {0}
+
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest]
-        
+
+    env:
+      # Pinned deliberately. The expected CSVs in tests/expected are tied to a
+      # particular ViennaRNA energy model, and 2.8.0 is the first release with
+      # the density_of_states fix described in src/vienna_wrapper.rs. Bumping
+      # this may legitimately change the expected output.
+      VIENNARNA_VERSION: '2.8.0'
+      CARGO_TERM_COLOR: always
+
     steps:
       - name: checkout repository
-        uses: actions/checkout@v3
-        
+        uses: actions/checkout@v4
+
+      - name: install libclang for bindgen
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libclang-dev
+
       - name: create environment with conda
         uses: conda-incubator/setup-miniconda@v3
         with:
-          miniconda-version: "latest"
-          channels: conda-forge,bioconda,defaults
+          miniforge-version: latest
+          channels: conda-forge,bioconda
+          channel-priority: strict
           auto-activate-base: false
-          activate-environment: cryptkeeper
-          environment-file: environment.yml
-      
-      - name: check solution
+          activate-environment: ostir
+
+      - name: install ViennaRNA
         run: |
-          conda env export
-      - name: install ostir
+          conda install -y "viennarna=${VIENNARNA_VERSION}" pkg-config
+          conda list
+          RNAfold --version
+
+      - name: point the build at the conda ViennaRNA
         run: |
-          pip install ./
-      
+          # librna-sys locates libRNA.a and the ViennaRNA headers through
+          # pkg-config; the binary then needs conda's libgsl/libmpfr/libgomp at
+          # run time.
+          echo "PKG_CONFIG_PATH=${CONDA_PREFIX}/lib/pkgconfig:${PKG_CONFIG_PATH}" >> "$GITHUB_ENV"
+          echo "LD_LIBRARY_PATH=${CONDA_PREFIX}/lib:${LD_LIBRARY_PATH}" >> "$GITHUB_ENV"
+          pkg-config --modversion RNAlib2
+
+      - name: set up the Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustc --version
+          cargo --version
+
+      - name: cache cargo artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock') }}-vienna-${{ env.VIENNARNA_VERSION }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: build ostir
+        run: cargo build --release --locked
+
       - name: test ostir
+        run: cargo test --release --locked
+
+      - name: check output consistency
         run: |
-          which ostir
-          python -m unittest
+          # End-to-end parity checks against the reference CSVs, run through the
+          # built binary. The cases mirror the integration tests of the Python
+          # implementation; cargo test covers only the first three in process.
+          mkdir -p tests/output
+          ostir=./target/release/ostir
+          failed=()
+
+          check() {
+            local name=$1; shift
+            echo "::group::$name"
+            local out="tests/output/${name}.csv"
+            local expected="tests/expected/${name}.csv"
+            if "$ostir" "$@" -o "$out" -v 0 && diff -u "$expected" "$out"; then
+              echo "OK: $name"
+            else
+              echo "::error::$name does not match tests/expected/${name}.csv"
+              failed+=("$name")
+            fi
+            echo "::endgroup::"
+          }
+
+          check command_line_FASTA_input \
+            -j 4 -i tests/input/command_line_FASTA_input.fa
+          check command_line_string_input \
+            -j 4 -p -i TTCTAGAAAAAAAATAAGGAGGTAAAATGGCGAGCTCTGAAGACGTTATCAAAGAGTTCATGCGTTTCAAAGTTCGTATG
+          check command_line_CSV_input \
+            -j 4 -i tests/input/command_line_CSV_input.csv
+          check command_line_CSV_input_alternate_columns_and_defaults \
+            -j 4 -a TCTGAAGAC -p -q -i tests/input/command_line_CSV_input_alternate_columns_and_defaults.csv
+          check Salis2009 \
+            -j 8 -p -i tests/input/Salis2009.csv
+          check T7_genome \
+            -j 8 -i tests/input/T7_genome.fasta
+
+          if [ ${#failed[@]} -ne 0 ]; then
+            echo "Output consistency failures: ${failed[*]}"
+            exit 1
+          fi
+
+      - name: upload test output
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-output-${{ matrix.os }}
+          path: tests/output/
+          if-no-files-found: ignore
