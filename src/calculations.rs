@@ -1,11 +1,15 @@
 use crate::constants::*;
 use crate::types::DanglesSetting;
 use crate::vienna_wrapper::mfe;
-use std::cmp::{max, min};
+use std::cmp::min;
 
 /// Calculates the minimum free energy of the mRNA structure in the window around start_pos.
-/// Returns the MFE energy in kcal/mol.
-pub fn calc_dg_mrna(mrna: &str, start_pos: usize, dangles: &DanglesSetting) -> f64 {
+/// Returns the MFE energy in kcal/mol, or None if the fold failed.
+///
+/// Returns None rather than 0.0 on failure: a 0.0 here is indistinguishable
+/// from a genuine zero-energy fold and would be published as a valid dG_mRNA,
+/// skewing dG_total and the reported expression level.
+pub fn calc_dg_mrna(mrna: &str, start_pos: usize, dangles: &DanglesSetting) -> Option<f64> {
     let begin = if start_pos > CUTOFF { start_pos - CUTOFF } else { 0 };
     let end = min(mrna.len(), start_pos + CUTOFF);
     let trimmed = &mrna[begin..end];
@@ -13,25 +17,16 @@ pub fn calc_dg_mrna(mrna: &str, start_pos: usize, dangles: &DanglesSetting) -> f
     match mfe(&seqs, "", DEFAULT_TEMP, dangles) {
         Ok(fold) => {
             // Round to 2 decimal places to match Python's ostir ViennaRNA.mfe() behavior
-            (*fold.get_d_g() as f64 * 100.0).round() / 100.0
+            Some((*fold.get_d_g() as f64 * 100.0).round() / 100.0)
         }
-        Err(_) => 0.0,
+        Err(e) => {
+            eprintln!("Warning: mRNA fold failed at position {start_pos}: {e}");
+            None
+        }
     }
 }
 
-/// Calculates a dG-like penalty for the ribosome binding away from the optimal start position.
-pub fn calc_spacing_penalty(aligned_spacing: usize) -> f64 {
-    let ds: f64 = (aligned_spacing as isize - OPTIMAL_SPACING as isize) as f64;
-    if aligned_spacing < OPTIMAL_SPACING {
-        DG_SPACING_PUSH[0]
-            / (1.0 + (DG_SPACING_PUSH[1] * (ds + DG_SPACING_PUSH[2])).exp())
-                .powf(DG_SPACING_PUSH[3])
-    } else {
-        DG_SPACING_PULL[0] * ds * ds + DG_SPACING_PULL[1] * ds + DG_SPACING_PULL[2]
-    }
-}
-
-#[allow(dead_code)]
-fn cutoff_mrna<'a>(mrna: &'a str, start_pos: usize) -> &'a str {
-    &mrna[max(0, start_pos as isize - CUTOFF as isize) as usize..min(mrna.len(), start_pos + CUTOFF)]
-}
+// NOTE: the spacing penalty lives in hybridization::calc_dg_spacing, which also
+// guards against a non-finite aligned spacing. A second copy used to live here
+// without that guard; it was unused and has been removed to stop the two
+// diverging.

@@ -8,7 +8,7 @@ mod vienna_wrapper;
 use calculations::calc_dg_mrna;
 use clap::Parser;
 use constants::*;
-use file_parser::{parse_csv_file, parse_fasta_file, parse_fasta_str, OstirInput};
+use file_parser::{normalize_sequence, parse_csv_file, parse_fasta_file, OstirInput};
 use hybridization::{calc_dg_mrna_rrna, calc_dg_standby_site};
 use indicatif::{ProgressBar, ProgressStyle};
 use rayon::prelude::*;
@@ -61,8 +61,12 @@ fn find_start_codons(sequence: &str, start_range: (usize, usize)) -> Vec<(usize,
     let mut result = Vec::new();
     for i in begin_0..=end_0 {
         let codon = &sequence[i..i + 3];
+        // CTG/CUG are deliberately excluded, matching the reference
+        // implementation's start_codons list ("Ignores CTG/CUG",
+        // ostir_calculations.py:29). Their energies stay in the table below so a
+        // caller that supplies one explicitly still gets the right value.
         match codon.to_uppercase().as_str() {
-            "ATG" | "AUG" | "GTG" | "GUG" | "TTG" | "UUG" | "CTG" | "CUG" => {
+            "ATG" | "AUG" | "GTG" | "GUG" | "TTG" | "UUG" => {
                 result.push((i, codon.to_string()));
             }
             _ => {}
@@ -102,6 +106,23 @@ fn round4(x: f64) -> f64 {
     (x * factor).round() / factor
 }
 
+/// Format a float the way Python's `str()` does, so the CSV matches the
+/// reference output byte for byte.
+///
+/// Rust's `f64::to_string` is shortest-round-trip like Python's `repr`, but it
+/// prints integral values without a decimal point (`0` where Python writes
+/// `0.0`). 2198 of the 15995 numeric fields in tests/expected are integral, so
+/// this suffix matters for every comparison. Negative zero keeps its sign, as
+/// in Python.
+pub fn fmt_f64(x: f64) -> String {
+    let s = x.to_string();
+    if s.contains('.') || s.contains('e') || s.contains("inf") || s.contains("NaN") {
+        s
+    } else {
+        format!("{}.0", s)
+    }
+}
+
 /// Compute OSTIR results for a single (start_pos, codon) pair.
 fn compute_one(
     sequence: &str,
@@ -116,10 +137,23 @@ fn compute_one(
         DanglesSetting::new("all").unwrap()
     };
 
-    let dg_mrna = calc_dg_mrna(sequence, start_pos, &dangles);
+    let dg_mrna = calc_dg_mrna(sequence, start_pos, &dangles)?;
     let mrna_rrna_output = calc_dg_mrna_rrna(sequence, asd, start_pos, &dangles, None);
 
     let (dg_mrna_rrna_withspacing_raw, structure, spacing_value) = mrna_rrna_output?;
+
+    // Reproduce ostir_worker.py:47 — `if not dG_mRNA_rRNA_withspacing: return None`.
+    // Python's truthiness drops the start site when this is None *or exactly
+    // 0.0*, which happens when the chosen structure has no base pairs and the
+    // aligned spacing is exactly optimal. Without this, 6 extra sites appear in
+    // the T7 genome output (e.g. TTG@1199, ATG@6807).
+    //
+    // Conflating 0.0 with "no result" looks unintentional upstream, but it
+    // decides the reference output, so the port matches it. Worth raising
+    // against barricklab/ostir separately rather than diverging here.
+    if dg_mrna_rrna_withspacing_raw == 0.0 {
+        return None;
+    }
 
     let dg_mrna_rrna_withspacing = dg_mrna_rrna_withspacing_raw - HYBRIDIZATION_PENALTY;
     let dg_mrna_rrna_nospacing = structure.dg_mrna_rrna - HYBRIDIZATION_PENALTY;
@@ -137,7 +171,10 @@ fn compute_one(
 
     Some(OstirResult {
         name: name.to_string(),
-        start_codon: codon.to_uppercase().replace('T', "U"),
+        // Emitted as it appears in the (uppercased) input, like Python's
+        // ostir_worker: a DNA input yields ATG, an RNA input AUG. Do not
+        // transliterate to RNA here — tests/expected uses the input alphabet.
+        start_codon: codon.to_uppercase(),
         start_position: start_pos + 1,
         expression: round4(expression),
         rbs_distance_bp,
@@ -195,22 +232,17 @@ pub fn ostir(
 
     let pb_ref = &pb;
 
-    // Forward pass — parallel when threads > 1, sequential otherwise
+    // Forward pass — parallel when threads > 1, sequential otherwise.
+    // The rayon pool is configured once in main() rather than rebuilt per call.
     let mut results: Vec<OstirResult> = if threads > 1 {
-        rayon::ThreadPoolBuilder::new()
-            .num_threads(threads)
-            .build()
-            .unwrap()
-            .install(|| {
-                start_codons
-                    .par_iter()
-                    .filter_map(|(start_pos, codon)| {
-                        let r = compute_one(&working_seq, name, *start_pos, codon, asd);
-                        if let Some(pb) = pb_ref { pb.inc(1); }
-                        r
-                    })
-                    .collect()
+        start_codons
+            .par_iter()
+            .filter_map(|(start_pos, codon)| {
+                let r = compute_one(&working_seq, name, *start_pos, codon, asd);
+                if let Some(pb) = pb_ref { pb.inc(1); }
+                r
             })
+            .collect()
     } else {
         start_codons
             .iter()
@@ -234,21 +266,15 @@ pub fn ostir(
         };
         let rc_codons = find_start_codons(&rc_working, (1, rc_len.min(start_range.1)));
         let rc_results: Vec<OstirResult> = if threads > 1 {
-            rayon::ThreadPoolBuilder::new()
-                .num_threads(threads)
-                .build()
-                .unwrap()
-                .install(|| {
-                    rc_codons
-                        .par_iter()
-                        .filter_map(|(start_pos, codon)| {
-                            let mut r = compute_one(&rc_working, name, *start_pos, codon, asd)?;
-                            r.start_position = sequence.len() - start_pos;
-                            if let Some(pb) = pb_ref { pb.inc(1); }
-                            Some(r)
-                        })
-                        .collect()
+            rc_codons
+                .par_iter()
+                .filter_map(|(start_pos, codon)| {
+                    let mut r = compute_one(&rc_working, name, *start_pos, codon, asd)?;
+                    r.start_position = sequence.len() - start_pos;
+                    if let Some(pb) = pb_ref { pb.inc(1); }
+                    Some(r)
                 })
+                .collect()
         } else {
             rc_codons
                 .iter()
@@ -301,14 +327,14 @@ fn write_results<W: io::Write>(
         if let Some(s) = sequence_col { row.push(s.to_string()); }
         row.push(r.start_codon.clone());
         row.push(r.start_position.to_string());
-        row.push(r.expression.to_string());
+        row.push(fmt_f64(r.expression));
         row.push(r.rbs_distance_bp.to_string());
-        row.push(r.dg_total.to_string());
-        row.push(r.dg_rrna_mrna.to_string());
-        row.push(r.dg_mrna.to_string());
-        row.push(r.dg_spacing.to_string());
-        row.push(r.dg_standby.to_string());
-        row.push(r.dg_start_codon.to_string());
+        row.push(fmt_f64(r.dg_total));
+        row.push(fmt_f64(r.dg_rrna_mrna));
+        row.push(fmt_f64(r.dg_mrna));
+        row.push(fmt_f64(r.dg_spacing));
+        row.push(fmt_f64(r.dg_standby));
+        row.push(fmt_f64(r.dg_start_codon));
         wtr.write_record(&row).expect("Failed to write CSV record");
     }
 }
@@ -369,9 +395,23 @@ fn main() {
     }
     let verbosity = cli.verbosity.min(1);
 
+    // Configure the rayon pool once for the whole run rather than rebuilding it
+    // per sequence. NOTE: ViennaRNA's global state forces a lock around most of
+    // the per-codon work (see vienna_wrapper), so this currently yields little
+    // speedup; it is a prerequisite for narrowing that lock later.
+    if cli.threads > 1 {
+        if let Err(e) = rayon::ThreadPoolBuilder::new()
+            .num_threads(cli.threads)
+            .build_global()
+        {
+            eprintln!("Warning: could not configure thread pool: {e}");
+        }
+    }
+
     // Build a default OstirInput from CLI args
     let defaults = OstirInput {
         sequence: String::new(),
+        display_sequence: String::new(),
         name: "unnamed".to_string(),
         asd: cli.asd.clone(),
         start: cli.start,
@@ -394,8 +434,13 @@ fn main() {
             }
         } else {
             // Raw sequence string
+            let sequence = normalize_sequence(&cli.input).unwrap_or_else(|e| {
+                eprintln!("Error: {e}");
+                std::process::exit(1);
+            });
             vec![OstirInput {
-                sequence: cli.input.clone(),
+                display_sequence: cli.input.clone(),
+                sequence,
                 name: "unnamed".to_string(),
                 ..defaults
             }]
@@ -424,7 +469,7 @@ fn main() {
             cli.threads,
             verbosity,
         );
-        let seq_col = if input.print_sequence { Some(input.sequence.as_str()) } else { None };
+        let seq_col = if input.print_sequence { Some(input.display_sequence.as_str()) } else { None };
         let asd_col = if input.print_asd { Some(input.asd.as_str()) } else { None };
         write_results(&mut wtr, &results, seq_col, asd_col, &mut headers_written);
     }
@@ -523,6 +568,7 @@ mod tests {
 
         let defaults = OstirInput {
             sequence: String::new(),
+            display_sequence: String::new(),
             name: "unnamed".to_string(),
             asd: cli.asd.clone(),
             start: cli.start,
@@ -542,7 +588,12 @@ mod tests {
                     parse_fasta_file(p, &defaults).expect("Failed to parse FASTA")
                 }
             } else {
-                vec![OstirInput { sequence: cli.input.clone(), name: "unnamed".to_string(), ..defaults }]
+                vec![OstirInput {
+                    sequence: normalize_sequence(&cli.input).expect("invalid sequence"),
+                    display_sequence: cli.input.clone(),
+                    name: "unnamed".to_string(),
+                    ..defaults
+                }]
             }
         };
 
@@ -552,7 +603,7 @@ mod tests {
         for input in inputs {
             let end = input.end.unwrap_or(input.sequence.len());
             let results = ostir(&input.sequence, &input.name, (input.start, end), &input.asd, input.circular, cli.bidirectional, cli.threads, 0);
-            let seq_col = if input.print_sequence { Some(input.sequence.as_str()) } else { None };
+            let seq_col = if input.print_sequence { Some(input.display_sequence.as_str()) } else { None };
             let asd_col = if input.print_asd { Some(input.asd.as_str()) } else { None };
             write_results(&mut wtr, &results, seq_col, asd_col, &mut headers_written);
         }
@@ -616,7 +667,8 @@ mod tests {
         assert!(!results.is_empty(), "Expected at least one result");
         // Previously crashed due to ViennaRNA density_of_states negative index bug
         let r = &results[0];
-        assert_eq!(r.start_codon, "AUG");
+        // DNA input, so the codon is reported as ATG (not transliterated to RNA)
+        assert_eq!(r.start_codon, "ATG");
         assert_eq!(r.start_position, 11);
     }
 

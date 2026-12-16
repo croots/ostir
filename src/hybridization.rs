@@ -67,6 +67,14 @@ pub fn calc_dg_mrna_rrna(
     dangles: &DanglesSetting,
     _constraints: Option<&str>,
 ) -> Option<(f64, MRNARRNAStructure, f64)> {
+    // Upstream raises ValueError("No rRNA sequence provided.") here; without an
+    // anti-Shine-Dalgarno sequence there is nothing to hybridize against and
+    // every downstream energy would be meaningless.
+    if rrna.is_empty() {
+        eprintln!("Error: no anti-Shine-Dalgarno (rRNA) sequence provided.");
+        return None;
+    }
+
     let begin = if start_pos > CUTOFF { start_pos - CUTOFF } else { 0 };
     let mrna_len = min(mrna_in.len(), start_pos.saturating_add(CUTOFF));
     let start_pos_in_subsequence = min(start_pos, CUTOFF);
