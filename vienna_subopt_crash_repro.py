@@ -7,8 +7,17 @@ Calling vrna_subopt_cb (or the Python equivalent fc.subopt()) on a cofold sequen
 of a short mRNA fragment and an anti-Shine-Dalgarno rRNA sequence can write past
 the beginning of the global array density_of_states[MAXDOS+1].
 
-The root cause — missing lower-bound guard on the bucket index — is present in
-ALL versions including 2.7.2.  In 2.6.4 the write corrupted the global pointer
+FIXED UPSTREAM IN 2.8.0 (released 2026-11-06).  Commit bc6daf65, "Fix
+Wuchty-style subopt*() for dangles==1|3", clamps a negative bucket index to 0
+and memsets density_of_states at the start of each vrna_subopt_cb call.  It
+credits https://github.com/ViennaRNA/ViennaRNA/issues/291.  The maintainer's
+diagnosis: an MFE computed under dangles=2 can be higher than the energy of a
+structure subopt produces under dangles=1|3, which is how the index goes
+negative.  Everything below describes 2.6.4 - 2.7.2, which OSTIR still supports,
+so the workaround in src/vienna_wrapper.rs stays until 2.8.0 is required.
+
+The root cause — missing lower-bound guard on the bucket index — was present in
+ALL versions up to and including 2.7.2.  In 2.6.4 the write corrupted the global pointer
 last_param_file (located immediately before the array in BSS), causing a SIGSEGV
 on the very next call to vrna_fold_compound().  In 2.7.2 a correction offset was
 added that makes the common-case inputs safe, but the guard is still absent and
@@ -36,7 +45,7 @@ The index 'e' is computed as:
     # e = -1 when structure_energy < min_en - 0.11 kcal/mol
 
 The correction offset in 2.7.2 makes the threshold slightly harder to reach but
-does NOT eliminate the possibility.  Neither version bounds e from below.
+does NOT eliminate the possibility.  Neither version bounds e from below; 2.8.0 does.
 
 HOW THE INDEX GOES NEGATIVE
 ----------------------------
